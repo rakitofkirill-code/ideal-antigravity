@@ -1,0 +1,166 @@
+name: CI & Release (Windows GNU + MSVC)
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  check-gnu:
+    name: Build, Test, Clippy & Fmt (x86_64-pc-windows-gnu)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run Tests
+        run: cargo test --all-targets
+      - name: Build Release (GNU) & Verify Startup + WebView2Loader.dll
+        shell: pwsh
+        run: |
+          cargo build --release
+          $dll = Get-ChildItem -Path target/release/build -Recurse -Filter WebView2Loader.dll | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
+          if (-not $dll) { throw "Expected x64 WebView2Loader.dll for GNU build" }
+          Copy-Item -Force $dll.FullName target/release/WebView2Loader.dll
+          if (-not (Test-Path target/release/WebView2Loader.dll)) { throw "Failed to stage WebView2Loader.dll" }
+          $p = Start-Process -FilePath target/release/ideal-antigravity.exe -ArgumentList '--version' -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "GNU release binary exited with $($p.ExitCode)" }
+
+  release-msvc:
+    name: Build & Package Release (x86_64-pc-windows-msvc + Icon/PE)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-msvc
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Clippy (MSVC)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run Tests (MSVC)
+        run: cargo test --all-targets
+      - name: Build Release Binary (MSVC with embedded icon & manifest)
+        shell: pwsh
+        env:
+          IDEAL_AGY_UPDATE_REPO: ${{ github.repository }}
+        run: |
+          cargo build --release
+          $exe = "target/release/ideal-antigravity.exe"
+          $setup = "target/release/ideal-antigravity-setup.exe"
+          if (-not (Test-Path $exe)) { throw "Missing MSVC release binary" }
+          if (-not (Test-Path $setup)) { throw "Missing MSVC setup bootstrapper" }
+          $p = Start-Process -FilePath $exe -ArgumentList '--version' -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "MSVC release binary exited with $($p.ExitCode)" }
+          $s = Start-Process -FilePath $setup -ArgumentList '--version' -PassThru -Wait
+          if ($s.ExitCode -ne 0) { throw "MSVC setup binary exited with $($s.ExitCode)" }
+      - name: Package Portable ZIP + Installer & Launch Scripts + Verify Standalone Packaging
+        shell: pwsh
+        run: |
+          $stage = "dist/ideal-antigravity-win64"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/ideal-antigravity.exe" "$stage/IdealAntigravity.exe"
+          Copy-Item "scripts/install-ideal-antigravity.ps1" "$stage/Install-IdealAntigravity.ps1"
+          Copy-Item "scripts/Launch-IdealAntigravity.cmd" "$stage/Launch-IdealAntigravity.cmd"
+          Copy-Item "LICENSE" "$stage/LICENSE"
+          Copy-Item "THIRD_PARTY_NOTICES.md" "$stage/THIRD_PARTY_NOTICES.md"
+          Copy-Item "README.md" "$stage/README.md"
+          Copy-Item "README.en.md" "$stage/README.en.md"
+
+          # Verify whether MSVC binary imports WebView2Loader.dll dynamically; locate dumpbin via vswhere
+          # and fall back to inspecting the PE binary directly so detection never silently skips.
+          $needsLoaderDll = $false
+          $dumpbin = Get-Command dumpbin.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
+          if (-not $dumpbin) {
+            $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+            if (Test-Path $vswhere) {
+              $vsRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+              if ($vsRoot) {
+                $dumpbin = Get-ChildItem -Path "$vsRoot\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue |
+                  Where-Object { $_.FullName -match 'Hostx64\\x64' } |
+                  Select-Object -ExpandProperty FullName -First 1
+              }
+            }
+          }
+          if ($dumpbin) {
+            $deps = & $dumpbin /dependents "$stage/IdealAntigravity.exe" | Out-String
+            Write-Host $deps
+            if ($deps -match 'WebView2Loader\.dll') { $needsLoaderDll = $true }
+          } else {
+            Write-Host "dumpbin.exe not found; scanning PE import strings directly for WebView2Loader.dll"
+            $peAscii = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes("$stage/IdealAntigravity.exe"))
+            if ($peAscii -match 'WebView2Loader\.dll') { $needsLoaderDll = $true }
+          }
+          $loaderDll = Get-ChildItem -Path target/release/build -Recurse -Filter WebView2Loader.dll -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'x64' } |
+            Select-Object -First 1
+          if ($needsLoaderDll) {
+            if (-not $loaderDll) { throw "MSVC binary imports WebView2Loader.dll dynamically, but x64 WebView2Loader.dll was not found" }
+            Copy-Item -Force $loaderDll.FullName "$stage/WebView2Loader.dll"
+          } elseif ($loaderDll) {
+            Write-Host "MSVC binary statically links WebView2LoaderStatic (standalone EXE verified)."
+          }
+
+          # Execute staged standalone binary outside target/release to prove zero missing DLL dependencies
+          $stagedProc = Start-Process -FilePath "$stage/IdealAntigravity.exe" -WorkingDirectory $stage -ArgumentList '--version' -PassThru -Wait
+          if ($stagedProc.ExitCode -ne 0) { throw "Staged standalone IdealAntigravity.exe exited with $($stagedProc.ExitCode)" }
+
+          $zipName = "IdealAntigravity-x86_64-windows-msvc.zip"
+          $zipPath = "dist/$zipName"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
+          Copy-Item "target/release/ideal-antigravity-setup.exe" "dist/IdealAntigravity-Setup.exe"
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zipPath))
+          try {
+            $entryNames = $archive.Entries | ForEach-Object { $_.FullName }
+            foreach ($req in @('IdealAntigravity.exe', 'Install-IdealAntigravity.ps1', 'Launch-IdealAntigravity.cmd', 'LICENSE', 'README.md')) {
+              if ($entryNames -notcontains $req) { throw "Release ZIP missing required file: $req" }
+            }
+          } finally {
+            $archive.Dispose()
+          }
+
+          $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $ver = if ($env:GITHUB_REF_NAME -match '^v?(\d+\.\d+\.\d+.*)$') { $Matches[1] } else { $cargoVer }
+          $sha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $repo = $env:GITHUB_REPOSITORY
+          $latest = [ordered]@{
+            version     = $ver
+            assetName   = $zipName
+            downloadUrl = "https://github.com/$repo/releases/latest/download/$zipName"
+            sha256      = $sha
+            publishedAt = (Get-Date).ToUniversalTime().ToString('o')
+            notes       = "Ideal Antigravity v$ver — native Rust + WebView2 host & Setup.exe (SHA-256: $sha)"
+          }
+          $latest | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 "dist/latest.json"
+      - name: Upload Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: IdealAntigravity-win64-msvc
+          path: |
+            dist/IdealAntigravity-Setup.exe
+            dist/IdealAntigravity-x86_64-windows-msvc.zip
+            dist/latest.json
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/IdealAntigravity-Setup.exe
+            dist/IdealAntigravity-x86_64-windows-msvc.zip
+            dist/latest.json

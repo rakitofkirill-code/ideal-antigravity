@@ -1,0 +1,82 @@
+[package]
+name = "ideal-antigravity"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Fast, low-RAM native Rust + WebView2 host for Antigravity 2.40.0+ with modular customization and clean-room local file & subagent UX"
+repository = "https://github.com/rakitofkirill-code/ideal-antigravity"
+readme = "README.md"
+build = "build.rs"
+
+[lib]
+name = "ideal_antigravity"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ideal-antigravity"
+path = "src/main.rs"
+
+[[bin]]
+name = "ideal-antigravity-setup"
+path = "src/bin/setup.rs"
+
+[dependencies]
+# Windowing & WebView2 (pure Rust + prebuilt WebView2 loader import libs; compiles on GNU & MSVC)
+tao = "0.30"
+wry = { version = "0.47", features = ["devtools"] }
+webview2-com = "0.33"
+
+# Serialization & core utilities
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+# Pin pre-raw-dylib versions so x86_64-pc-windows-gnu compiles out of the box without external dlltool.exe
+parking_lot = "=0.12.3"
+url = "2"
+percent-encoding = "2"
+base64 = "0.22"
+sha2 = "0.10"
+hex = "0.4"
+
+# Pure-Rust ZIP (miniz_oxide via deflate; no C compiler needed on x86_64-pc-windows-gnu)
+zip = { version = "2.2", default-features = false, features = ["deflate", "time"] }
+
+# Pure-Rust AES-256-GCM for Chrome v10/v20 DPAPI cookie decryption
+aes-gcm = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.58"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_UI_Controls",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[patch.crates-io]
+wry = { path = "vendor/wry" }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
